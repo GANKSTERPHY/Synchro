@@ -5,21 +5,28 @@
 #include <SD.h>
 #include <esp_heap_caps.h>
 
+#include <Adafruit_NeoPixel.h>
+
+#define LED_PIN 48     // onboard RGB LED pin
+#define NUM_LEDS 1
+
+Adafruit_NeoPixel led(NUM_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
+
 TFT_eSPI tft = TFT_eSPI();
 TFT_eSprite spr = TFT_eSprite(&tft);
 WiFiServer server(80);
 
 // ----- CONFIG -----
-const int button1 = 25;  // lane 0
-const int button2 = 26;  // lane 1
-const int button3 = 27;  // lane 2
-const int button4 = 14;  // lane 3
-const char* ssid = "WIFI_SSID";
-const char* password = "WIFI_PASS";
+const int button1 = 37;  // lane 0
+const int button2 = 38;  // lane 1
+const int button3 = 39;  // lane 2
+const int button4 = 40;  // lane 3
+const char* ssid = "Guh";
+const char* password = "Nuhuhwhysolong";
 
 // SD on HSPI
-#define SD_SCK   32
-#define SD_MISO  19
+#define SD_SCK   6
+#define SD_MISO  21
 #define SD_MOSI  13
 #define SD_CS    4
 SPIClass spiSD(HSPI);
@@ -358,31 +365,42 @@ void drawWiFiScreen(bool connecting) {
 ///////////////////// SD Card Functions /////////////////////
 
 bool initSDCard() {
+  Serial.println("Initializing SD card over HSPI...");
+  Serial.printf("SD pins: SCK=%d MISO=%d MOSI=%d CS=%d\n", SD_SCK, SD_MISO, SD_MOSI, SD_CS);
+
   pinMode(SD_CS, OUTPUT);
   digitalWrite(SD_CS, HIGH);
   delay(100);
   spiSD.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
-
+  
   bool sdOk = false;
-  const int frequencies[] = {10000000, 4000000};
-  for (int i = 0; i < 2 && !sdOk; i++) {
+  const int frequencies[] = {10000000, 4000000, 5000};
+  for (int i = 0; i < 3 && !sdOk; i++) {
+    Serial.printf("Trying SD.begin on HSPI at %d Hz...\n", frequencies[i]);
     if (SD.begin(SD_CS, spiSD, frequencies[i], "/sd", 5, false)) {
-      delay(200);
+      uint8_t cardType = SD.cardType();
       uint64_t totalBytes = SD.totalBytes();
-      if (totalBytes > 0) { sdOk = true; break; }
-      else { SD.end(); }
+      Serial.printf("SD.begin succeeded; card type=%u, filesystem size=%llu bytes\n",
+                    cardType, (unsigned long long)totalBytes);
+      if (cardType != CARD_NONE && totalBytes > 0) {
+        sdOk = true;
+      } else {
+        Serial.println("SD mounted but card type or filesystem size is invalid; ending mount.");
+        SD.end();
+      }
+    } else {
+      Serial.println("SD.begin failed on HSPI.");
     }
     delay(500);
   }
 
   if (!sdOk) {
-    SD.end(); delay(500);
-    if (SD.begin(SD_CS, SPI, 1000000)) { SD.end(); }
+    Serial.println("SD card unavailable. Check wiring, pin assignments, and card format.");
+    return false;
   }
-  if (!sdOk) return false;
 
-  uint8_t cardType = SD.cardType(); (void)cardType;
-  uint64_t cardSize = SD.cardSize() / (1024 * 1024); (void)cardSize;
+  uint64_t cardSize = SD.cardSize() / (1024 * 1024);
+  Serial.printf("SD card ready: %llu MB\n", (unsigned long long)cardSize);
   return true;
 }
 
@@ -415,6 +433,9 @@ void handleHandshake(WiFiClient& client) {
   client.print(",\"songs\":[");
 
   if (sdCardAvailable) {
+    Serial.println("SD card found");
+    led.setPixelColor(0, led.Color(0, 255, 0));  // Green
+    led.show();
     File root = SD.open("/");
     bool first = true;
     while (true) {
@@ -431,6 +452,10 @@ void handleHandshake(WiFiClient& client) {
       entry.close();
     }
     root.close();
+  }else{
+    led.setPixelColor(0, led.Color(0, 0, 255));  // Green
+    led.show();
+    Serial.println("SD card unavailable");
   }
   client.println("]}");
 }
@@ -759,9 +784,15 @@ void handleClient() {
     } else if (req.indexOf("POST /upload") >= 0) {
       handleUpload(client);
     } else {
+      // FIX: Add CORS headers to 404 response
       client.println("HTTP/1.1 404 Not Found");
+      client.println("Content-Type: application/json");
+      client.println("Access-Control-Allow-Origin: *");
+      client.println("Access-Control-Allow-Methods: GET, POST, OPTIONS");
+      client.println("Access-Control-Allow-Headers: Content-Type, Content-Length, Filename");
       client.println("Connection: close");
       client.println();
+      client.println("{\"error\":\"Not Found\"}");
       client.flush();
     }
   }
@@ -889,6 +920,7 @@ void initWiFi() {
 
 void setup() {
   Serial.begin(9600);
+  led.begin();
   delay(2000);
 
   for (int i = 0; i < NUM_LANES; i++) pinMode(buttonPins[i], INPUT_PULLUP);
