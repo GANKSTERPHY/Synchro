@@ -7,10 +7,10 @@ let arduinoIP = "";
 let currentlyPlayingIndex = -1;
 let audioElements = new Map();
 let songTimers = new Map();
-let gameAudio = null;  // Audio element for game playback
+let progressUpdateTimer = null;
 
-// Built-in song folders
-const builtInFolders = ["Last_Stardust", "Dispersion_Relation","Golden"];
+// These remain available from the webpage until they are uploaded to the ESP32.
+const builtInFolders = ["Last_Stardust", "Dispersion_Relation", "Golden"];
 
 // ===============================
 // Cookie Management
@@ -183,6 +183,7 @@ function showGameStatusPopup(songName, artist, duration) {
       <div style="font-size: 24px; margin-bottom: 10px; font-weight: bold;">🎮 Game Running</div>
       <div id="gameSongName" style="font-size: 20px; margin-bottom: 5px;"></div>
       <div id="gameArtist" style="font-size: 16px; opacity: 0.8; margin-bottom: 20px;"></div>
+      <div style="font-size: 13px; opacity: 0.8; margin-bottom: 12px;">Music plays from the controller</div>
       <div style="font-size: 14px; opacity: 0.7; margin-bottom: 10px;">Time Remaining:</div>
       <div id="gameCountdown" style="font-size: 48px; font-weight: bold; margin-bottom: 20px;">0:00</div>
       <div style="font-size: 12px; opacity: 0.6;">Redirecting to results when complete...</div>
@@ -204,11 +205,6 @@ function hideGameStatusPopup() {
     popup.style.display = 'none';
   }
   
-  // Stop game audio
-  if (gameAudio) {
-    gameAudio.pause();
-    gameAudio = null;
-  }
 }
 
 function updateGameCountdown(secondsLeft) {
@@ -223,30 +219,25 @@ function updateGameCountdown(secondsLeft) {
 // ===============================
 // Arduino Communication
 // ===============================
-async function isArduinoOnline(ip) {
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 3000);
-
-    const res = await fetch(ip + "/handshake", {
-      mode: "cors",
-      signal: controller.signal
-    });
-
-    clearTimeout(timeout);
-    return res.ok;
-  } catch (err) {
-    console.warn("Arduino not reachable:", err.message);
-    return false;
-  }
-}
-
 async function connectArduino() {
-  const ipInput = "synchro.local";
-  arduinoIP = `http://${ipInput.replace(/^https?:\/\//, '')}`;
+  const addressInput = document.getElementById('esp32Address');
+  const connectButton = document.getElementById('connectArduinoBtn');
+  const status = document.getElementById('connectionStatus');
+  const ipInput = (addressInput?.value || 'synchro.local').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  if (!ipInput) {
+    if (status) status.textContent = 'Enter the ESP32 IP address or hostname.';
+    return;
+  }
+
+  arduinoIP = `http://${ipInput}`;
+  if (connectButton) connectButton.disabled = true;
+  if (status) status.textContent = 'Connecting…';
 
   try {
-    const res = await fetch(arduinoIP + "/handshake", { mode: 'cors' });
+    const res = await fetch(arduinoIP + "/handshake", {
+      mode: 'cors',
+      targetAddressSpace: 'local'
+    });
     if (!res.ok) throw new Error("Handshake failed");
 
     arduinoConnected = true;
@@ -259,11 +250,14 @@ async function connectArduino() {
       console.log("Arduino song list:", data.songs);
       await loadArduinoSongs(data.songs);
     }
-    
+    renderSongs();
     hidePopup();
   } catch (err) {
     arduinoConnected = false;
     console.error("Failed to connect to Arduino:", err.message);
+    if (status) status.textContent = `Connection failed: ${err.message}. Check the address, Wi-Fi, and browser local-network permission.`;
+  } finally {
+    if (connectButton) connectButton.disabled = false;
   }
 }
 
@@ -285,7 +279,6 @@ async function uploadFileToArduino(file, arduinoIP, progressCallback) {
     const uint8Array = new Uint8Array(arrayBuffer);
     
     const headers = new Headers();
-    headers.append('Content-Length', uint8Array.length.toString());
     headers.append('Filename', sanitizedName);
     headers.append('Content-Type', 'application/octet-stream');
     
@@ -297,6 +290,7 @@ async function uploadFileToArduino(file, arduinoIP, progressCallback) {
       headers: headers,
       body: uint8Array,
       mode: 'cors',
+      targetAddressSpace: 'local',
       signal: controller.signal
     });
     
@@ -344,19 +338,20 @@ async function uploadSongPackageToArduino(song, arduinoIP, progressCallback) {
       }
     } else if (song.isBuiltIn) {
       try {
+        // Fetch the MP3 only when the user uploads this web song to the ESP32.
         const mp3Response = await fetch(song.audio);
         const jsonResponse = await fetch(`res/${baseName}/${baseName}.json`);
         const jpgResponse = await fetch(song.cover);
-        
+        if (!mp3Response.ok || !jsonResponse.ok) throw new Error('Web song files are missing');
+
         const mp3Blob = await mp3Response.blob();
         const jsonText = await jsonResponse.text();
-        const jpgBlob = await jpgResponse.blob();
-        
+        const jpgBlob = jpgResponse.ok ? await jpgResponse.blob() : null;
         mp3File = new File([mp3Blob], `${baseName}.mp3`, { type: 'audio/mpeg' });
         jsonFile = new File([new Blob([jsonText])], `${baseName}.json`, { type: 'application/json' });
-        jpgFile = new File([jpgBlob], `${baseName}.jpg`, { type: 'image/jpeg' });
+        if (jpgBlob) jpgFile = new File([jpgBlob], `${baseName}.jpg`, { type: 'image/jpeg' });
       } catch (err) {
-        throw new Error(`Failed to fetch built-in song files: ${err.message}`);
+        throw new Error(`Failed to prepare web song upload: ${err.message}`);
       }
     } else {
       throw new Error('Cannot upload this song type');
@@ -419,7 +414,10 @@ async function uploadSongPackageToArduino(song, arduinoIP, progressCallback) {
 
 async function checkSongExistsOnArduino(songFolderName, arduinoIP) {
   try {
-    const res = await fetch(`${arduinoIP}/handshake`, { mode: 'cors' });
+    const res = await fetch(`${arduinoIP}/handshake`, {
+      mode: 'cors',
+      targetAddressSpace: 'local'
+    });
     if (!res.ok) return false;
     
     const data = await res.json();
@@ -461,6 +459,8 @@ async function handleSongCardClick(song, songIndex) {
         updateLoadingOverlay(status.message, status.progress, status.subtext);
       });
       
+      song.isOnArduino = true;
+      renderSongs();
       console.log('Upload complete!');
       await new Promise(resolve => setTimeout(resolve, 1000));
     } else {
@@ -480,7 +480,7 @@ async function handleSongCardClick(song, songIndex) {
 }
 
 // ===============================
-// Game Control with Synchronized Audio
+// Game Control: audio playback is handled by the ESP32.
 // ===============================
 async function startGameOnArduino(song, songIndex) {
   if (!arduinoConnected) {
@@ -491,40 +491,31 @@ async function startGameOnArduino(song, songIndex) {
   
   try {
     console.log(`Starting game with song: ${song.name}`);
+
+    // Stop any browser preview so only the controller plays during the game.
+    audioElements.forEach((audio, index) => {
+      audio.pause();
+      audio.currentTime = 0;
+      updatePlayButton(index, false);
+    });
+    currentlyPlayingIndex = -1;
     
     // Send play command to Arduino
     const res = await fetch(`${arduinoIP}/play?song=${encodeURIComponent(baseName)}`, {
-      mode: 'cors'
+      mode: 'cors',
+      targetAddressSpace: 'local'
     });
     
-    if (!res.ok) throw new Error("Play request failed");
+    if (!res.ok) {
+      const error = await res.json().catch(() => ({}));
+      throw new Error(error.error || `Play request failed (${res.status})`);
+    }
     
     const result = await res.json();
     console.log('Play response:', result);
     
-    // Simple delay - just wait for countdown duration (3 seconds)
-    const countdownDuration = result.countdownDuration || 3000;
-    
-    console.log('Countdown duration:', countdownDuration, 'ms');
-    console.log('Audio will start in:', countdownDuration, 'ms');
-    
-    // Prepare audio
-    gameAudio = new Audio(song.audio);
-    gameAudio.volume = 0.7;
-    
-    // Preload audio
-    gameAudio.load();
-    
     // Show game status popup
     showGameStatusPopup(song.name, song.artist, song.length);
-    
-    // Wait for countdown duration, then start audio
-    setTimeout(() => {
-      console.log('Starting audio NOW');
-      gameAudio.play().catch(err => {
-        console.error('Failed to play audio:', err);
-      });
-    }, countdownDuration);
     
     // Track song completion with countdown + buffer
     trackSongCompletion(song, songIndex);
@@ -588,13 +579,12 @@ function trackSongCompletion(song, songIndex) {
 async function loadBuiltInSongs() {
   for (const folder of builtInFolders) {
     const jsonUrl = `res/${folder}/${folder}.json`;
-    const mp3Url = `res/${folder}/${folder}.mp3`;
-    const coverUrl = `res/${folder}/${folder}.jpg`;
-
     try {
-      const json = await fetch(jsonUrl).then(r => r.json());
-      
-      if (!songs.find(s => s.folderName === folder)) {
+      const response = await fetch(jsonUrl);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const json = await response.json();
+
+      if (!songs.find(song => song.folderName === folder)) {
         songs.push({
           name: json.songName || folder,
           folderName: folder,
@@ -602,14 +592,15 @@ async function loadBuiltInSongs() {
           length: json.length || 0,
           difficulty: json.difficulty || 3,
           tiles: json.tiles,
-          audio: mp3Url,
-          cover: coverUrl,
+          audio: `res/${folder}/${folder}.mp3`,
+          cover: `res/${folder}/${folder}.jpg`,
           isBuiltIn: true,
-          isFromArduino: false
+          isFromArduino: false,
+          isOnArduino: false
         });
       }
     } catch (err) {
-      console.error("Error loading built-in song:", folder, err);
+      console.error("Error loading web song:", folder, err);
     }
   }
 }
@@ -626,26 +617,40 @@ async function loadArduinoSongs(arduinoSongList) {
       continue;
     }
     
-    if (songs.find(s => s.folderName === folderName)) {
-      continue;
-    }
-
     try {
-      const jsonUrl = `${arduinoIP}/songs/${folderName}/${folderName}.json`;
-      const json = await fetch(jsonUrl, { mode: 'cors' }).then(r => r.json());
-      
-      songs.push({
-        name: json.songName || folderName,
-        folderName: folderName,
-        artist: json.artist || "Unknown Artist",
-        length: json.length || 0,
-        difficulty: json.difficulty || 3,
-        tiles: json.tiles,
-        audio: `${arduinoIP}/songs/${folderName}/${folderName}.mp3`,
-        cover: `${arduinoIP}/songs/${folderName}/${folderName}.jpg`,
-        isBuiltIn: false,
-        isFromArduino: true
-      });
+      const encodedFolder = encodeURIComponent(folderName);
+      const jsonUrl = `${arduinoIP}/songs/${encodedFolder}/${encodedFolder}.json`;
+      const json = await fetch(jsonUrl, {
+        mode: 'cors',
+        targetAddressSpace: 'local'
+      }).then(r => r.json());
+
+      const deviceSong = songs.find(song => song.folderName === folderName);
+      if (deviceSong) {
+        // Merge the device copy into its web card instead of showing a duplicate.
+        deviceSong.name = json.songName || deviceSong.name || folderName;
+        deviceSong.artist = json.artist || deviceSong.artist || "Unknown Artist";
+        deviceSong.length = json.length || deviceSong.length || 0;
+        deviceSong.difficulty = json.difficulty || deviceSong.difficulty || 3;
+        deviceSong.tiles = json.tiles;
+        deviceSong.audio = `${arduinoIP}/songs/${encodedFolder}/${encodedFolder}.mp3`;
+        deviceSong.cover = `${arduinoIP}/songs/${encodedFolder}/${encodedFolder}.jpg`;
+        deviceSong.isOnArduino = true;
+      } else {
+        songs.push({
+          name: json.songName || folderName,
+          folderName,
+          artist: json.artist || "Unknown Artist",
+          length: json.length || 0,
+          difficulty: json.difficulty || 3,
+          tiles: json.tiles,
+          audio: `${arduinoIP}/songs/${encodedFolder}/${encodedFolder}.mp3`,
+          cover: `${arduinoIP}/songs/${encodedFolder}/${encodedFolder}.jpg`,
+          isBuiltIn: false,
+          isFromArduino: true,
+          isOnArduino: true
+        });
+      }
     } catch (err) {
       console.error("Error loading Arduino song:", folderName, err);
     }
@@ -668,8 +673,10 @@ function togglePreview(songIndex) {
 
   let audio = audioElements.get(songIndex);
   if (!audio) {
-    audio = new Audio(song.audio);
+    audio = new Audio();
     audio.volume = 0.5;
+    audio.preload = 'none';
+    audio.src = song.audio;
     audioElements.set(songIndex, audio);
     
     audio.addEventListener('ended', () => {
@@ -765,6 +772,7 @@ function renderSongs() {
         <div class="stars">${stars}</div>
         <h3>${song.name}</h3>
         <p>${song.artist}</p>
+        <p class="song-device-status">${song.isOnArduino ? 'On ESP32' : 'Available on web • uploads when selected'}</p>
 
         <div class="progress-container">
           <div class="progress-bar">
@@ -808,7 +816,8 @@ function renderSongs() {
     grid.appendChild(card);
   });
 
-  setInterval(() => {
+  if (progressUpdateTimer) clearInterval(progressUpdateTimer);
+  progressUpdateTimer = setInterval(() => {
     songs.forEach((_, index) => {
       updateProgress(index);
     });
@@ -871,33 +880,10 @@ async function handleZipUpload(file) {
 // ===============================
 async function init() {
   await loadBuiltInSongs();
-  
-  const ip = getArduinoIP();
-  if (ip) {
-    arduinoIP = ip;
-    const online = await isArduinoOnline(ip);
-    
-    if (online) {
-      arduinoConnected = true;
-      hidePopup();
-      console.log("Arduino online at", ip);
-      
-      try {
-        const res = await fetch(ip + "/handshake", { mode: 'cors' });
-        const data = await res.json();
-        if (data && data.songs) {
-          await loadArduinoSongs(data.songs);
-        }
-      } catch (err) {
-        console.error("Failed to fetch Arduino songs:", err);
-      }
-    } else {
-      showPopup();
-    }
-  } else {
-    showPopup();
-    connectArduino();
-  }
+  const savedAddress = getCookie('arduinoIP');
+  const addressInput = document.getElementById('esp32Address');
+  if (savedAddress && addressInput) addressInput.value = savedAddress.replace(/^https?:\/\//i, '');
+  showPopup();
 
   renderSongs();
 }
@@ -913,6 +899,8 @@ window.addEventListener("load", async () => {
   closeBtn.addEventListener("click", () => {
     hidePopup();
   });
+
+  document.getElementById('connectArduinoBtn').addEventListener('click', connectArduino);
 
   const uploadBtn = document.querySelector('.add-btn');
   if (uploadBtn) {
@@ -949,7 +937,4 @@ window.addEventListener('beforeunload', () => {
     if (timer.interval) clearInterval(timer.interval);
   });
   
-  if (gameAudio) {
-    gameAudio.pause();
-  }
 });

@@ -314,6 +314,11 @@ nav a:hover {
   margin-bottom: 12px;
 }
 
+.song-info .song-device-status {
+  font-size: 0.78rem;
+  opacity: 0.72;
+}
+
 .stars {
   color: gold;
   font-size: 1.2rem;

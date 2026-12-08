@@ -4,6 +4,12 @@
 #include <ESPmDNS.h>
 #include <SD.h>
 #include <esp_heap_caps.h>
+#include <AudioFileSourceSD.h>
+#include <AudioGeneratorMP3.h>
+#include <AudioOutputI2S.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <string.h>
 
 #include <Adafruit_NeoPixel.h>
 
@@ -15,6 +21,26 @@ Adafruit_NeoPixel led(NUM_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
 TFT_eSPI tft = TFT_eSPI();
 TFT_eSprite spr = TFT_eSprite(&tft);
 WiFiServer server(80);
+
+// MAX98357A I2S wiring: BCLK=GPIO12, LRC/WS=GPIO11, DIN=GPIO10.
+#define I2S_BCLK 12
+#define I2S_LRC  11
+#define I2S_DOUT 10
+AudioGeneratorMP3 mp3;
+AudioFileSourceSD audioSource;
+// Larger DMA queue gives MP3 decoding more time between I2S buffer refills.
+AudioOutputI2S audioOutput(0, AudioOutputI2S::EXTERNAL_I2S, 32);
+bool audioTaskActive = false;
+
+struct AudioCommand {
+  uint8_t action;
+  uint32_t startAt;
+  char path[128];
+};
+
+const uint8_t AUDIO_COMMAND_START = 1;
+const uint8_t AUDIO_COMMAND_STOP = 2;
+QueueHandle_t audioCommandQueue = nullptr;
 
 // ----- CONFIG -----
 const int button1 = 37;  // lane 0
@@ -31,11 +57,14 @@ const char* password = "Nuhuhwhysolong";
 #define SD_CS    4
 SPIClass spiSD(HSPI);
 
+// Display wiring: LED and VCC=3.3V, SCK=GPIO18, SDI=GPIO16,
+// D/C=GPIO17, RST=board Reset, CS=GPIO5, GND=GND.
+
 // screen/game
 #define SCREEN_W 240
 #define SCREEN_H 320
 #define NUM_LANES 4
-#define UPDATE_INTERVAL 10
+#define UPDATE_INTERVAL 33  // Limit full-screen game redraws to about 30 FPS.
 #define SCROLL_WINDOW 2000
 #define SCROLL_OFFSET 100
 #define FLICKER_INTERVAL 1000
@@ -310,6 +339,19 @@ void drawMainScreen() {
   flickerMain = !flickerMain;
 }
 
+void drawWaitingMessage() {
+  // Only repaint the small blinking text region so audio keeps its I2S service time.
+  uint16_t background = fixColor(TFT_BLACK);
+  tft.fillRect(0, 190, SCREEN_W, 40, background);
+  if (flickerMain) {
+    tft.setTextSize(2);
+    tft.setTextColor(fixColor(TFT_WHITE), background);
+    tft.setCursor(22, 200);
+    tft.print("Waiting to Start");
+  }
+  flickerMain = !flickerMain;
+}
+
 void drawCountdownScreen(int secondsLeft) {
   spr.fillSprite(fixColor(TFT_BLACK));
   spr.setTextSize(2);
@@ -404,6 +446,89 @@ bool initSDCard() {
   return true;
 }
 
+void audioPlaybackTask(void* parameter) {
+  (void)parameter;
+  AudioCommand command;
+  bool waitingToStart = false;
+
+  for (;;) {
+    TickType_t waitTicks = (waitingToStart || mp3.isRunning()) ? 0 : portMAX_DELAY;
+    if (xQueueReceive(audioCommandQueue, &command, waitTicks) == pdTRUE) {
+      if (mp3.isRunning()) mp3.stop();
+      audioOutput.stop();
+      audioSource.close();
+      waitingToStart = false;
+
+      if (command.action == AUDIO_COMMAND_STOP) {
+        Serial.println("Audio playback stopped.");
+      } else if (command.action == AUDIO_COMMAND_START) {
+        if (audioSource.open(command.path)) {
+          waitingToStart = true;
+          Serial.print("Scheduled song audio: ");
+          Serial.println(command.path);
+        } else {
+          Serial.print("Could not open song audio: ");
+          Serial.println(command.path);
+        }
+      }
+    }
+
+    if (waitingToStart && (int32_t)(millis() - command.startAt) >= 0) {
+      audioOutput.SetPinout(I2S_BCLK, I2S_LRC, I2S_DOUT);
+      if (audioOutput.begin() && mp3.begin(&audioSource, &audioOutput)) {
+        waitingToStart = false;
+        Serial.println("Song audio started.");
+      } else {
+        audioOutput.stop();
+        audioSource.close();
+        waitingToStart = false;
+        Serial.println("MP3 decoder failed to start.");
+      }
+    }
+
+    if (mp3.isRunning() && !mp3.loop()) {
+      mp3.stop();
+      audioOutput.stop();
+      audioSource.close();
+      Serial.println("Song audio finished.");
+    }
+
+    if (waitingToStart || mp3.isRunning()) vTaskDelay(pdMS_TO_TICKS(1));
+  }
+}
+
+bool initAudioPlayback() {
+  audioCommandQueue = xQueueCreate(1, sizeof(AudioCommand));
+  if (!audioCommandQueue) {
+    Serial.println("Could not create audio command queue.");
+    return false;
+  }
+
+  audioTaskActive = xTaskCreatePinnedToCore(
+    audioPlaybackTask, "AudioPlayback", 8192, nullptr, 2, nullptr, 1) == pdPASS;
+  if (!audioTaskActive) Serial.println("Could not create audio playback task.");
+  return audioTaskActive;
+}
+
+bool scheduleSongAudio(const String& songFolder, uint32_t startAt) {
+  if (!audioTaskActive || !audioCommandQueue) return false;
+
+  String path = "/" + songFolder + "/" + songFolder + ".mp3";
+  AudioCommand command = {};
+  if (path.length() >= sizeof(command.path) || !SD.exists(path.c_str())) return false;
+  command.action = AUDIO_COMMAND_START;
+  command.startAt = startAt;
+  path.toCharArray(command.path, sizeof(command.path));
+  return xQueueOverwrite(audioCommandQueue, &command) == pdPASS;
+}
+
+void stopSongAudio() {
+  if (!audioTaskActive || !audioCommandQueue) return;
+  AudioCommand command = {};
+  command.action = AUDIO_COMMAND_STOP;
+  xQueueOverwrite(audioCommandQueue, &command);
+}
+
 ///////////////////// Network Functions /////////////////////
 
 void handleCORSPreflight(WiFiClient& client) {
@@ -460,6 +585,108 @@ void handleHandshake(WiFiClient& client) {
   client.println("]}");
 }
 
+int hexDigitValue(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+String decodeUrlPath(const String& encodedPath) {
+  String decoded;
+  decoded.reserve(encodedPath.length());
+  for (int i = 0; i < encodedPath.length(); i++) {
+    if (encodedPath[i] == '%' && i + 2 < encodedPath.length()) {
+      int hi = hexDigitValue(encodedPath[i + 1]);
+      int lo = hexDigitValue(encodedPath[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        decoded += (char)((hi << 4) | lo);
+        i += 2;
+        continue;
+      }
+    }
+    decoded += encodedPath[i] == '+' ? ' ' : encodedPath[i];
+  }
+  return decoded;
+}
+
+void sendSongFileError(WiFiClient& client, const char* status, const char* message) {
+  client.print("HTTP/1.1 ");
+  client.println(status);
+  client.println("Content-Type: application/json");
+  client.println("Access-Control-Allow-Origin: *");
+  client.println("Connection: close");
+  client.println();
+  client.print("{\"error\":\"");
+  client.print(message);
+  client.println("\"}");
+  client.flush();
+}
+
+void handleSongFile(WiFiClient& client, const String& requestPath) {
+  if (!sdCardAvailable) {
+    sendSongFileError(client, "503 Service Unavailable", "SD card unavailable");
+    return;
+  }
+
+  String relativePath = decodeUrlPath(requestPath.substring(7));  // Strip /songs/
+  int slash = relativePath.indexOf('/');
+  if (slash <= 0 || slash == relativePath.length() - 1 || relativePath.indexOf('/', slash + 1) >= 0) {
+    sendSongFileError(client, "400 Bad Request", "Expected /songs/<folder>/<filename>");
+    return;
+  }
+
+  String folderName = relativePath.substring(0, slash);
+  String filename = relativePath.substring(slash + 1);
+  if (folderName.indexOf("..") >= 0 || filename.indexOf("..") >= 0 ||
+      folderName.indexOf('\\') >= 0 || filename.indexOf('\\') >= 0) {
+    sendSongFileError(client, "400 Bad Request", "Invalid song path");
+    return;
+  }
+
+  String lowerFilename = filename;
+  lowerFilename.toLowerCase();
+  const char* contentType = nullptr;
+  if (lowerFilename.endsWith(".json")) contentType = "application/json";
+  else if (lowerFilename.endsWith(".mp3")) contentType = "audio/mpeg";
+  else if (lowerFilename.endsWith(".jpg") || lowerFilename.endsWith(".jpeg")) contentType = "image/jpeg";
+  else {
+    sendSongFileError(client, "415 Unsupported Media Type", "Only song JSON, MP3, and JPG files are served");
+    return;
+  }
+
+  String filePath = "/" + folderName + "/" + filename;
+  File file = SD.open(filePath.c_str(), FILE_READ);
+  if (!file || file.isDirectory()) {
+    if (file) file.close();
+    sendSongFileError(client, "404 Not Found", "Song file not found on SD card");
+    return;
+  }
+
+  client.println("HTTP/1.1 200 OK");
+  client.print("Content-Type: ");
+  client.println(contentType);
+  client.print("Content-Length: ");
+  client.println((unsigned long)file.size());
+  client.println("Access-Control-Allow-Origin: *");
+  client.println("Connection: close");
+  client.println();
+
+  uint8_t buffer[1024];
+  while (file.available() && client.connected()) {
+    size_t bytesRead = file.read(buffer, sizeof(buffer));
+    if (bytesRead == 0) break;
+    size_t offset = 0;
+    while (offset < bytesRead && client.connected()) {
+      size_t bytesSent = client.write(buffer + offset, bytesRead - offset);
+      if (bytesSent == 0) delay(1);
+      else offset += bytesSent;
+    }
+  }
+  file.close();
+  client.flush();
+}
+
 void handlePlay(WiFiClient& client, String songFolder) {
   songFolder.trim();
   if (songFolder.length() == 0) {
@@ -487,8 +714,19 @@ void handlePlay(WiFiClient& client, String songFolder) {
     return;
   }
 
-  state = 1;
   countdownStartTime = millis();
+  if (!audioTaskActive || !scheduleSongAudio(songFolder, countdownStartTime + COUNTDOWN_DURATION)) {
+    client.println("HTTP/1.1 404 Not Found");
+    client.println("Content-Type: application/json");
+    client.println("Access-Control-Allow-Origin: *");
+    client.println("Connection: close");
+    client.println();
+    client.println("{\"error\":\"Could not schedule the song MP3 from SD card\"}");
+    client.flush();
+    return;
+  }
+
+  state = 1;
   resetScore();
   gameEnded = false;
 
@@ -511,6 +749,7 @@ void handlePlay(WiFiClient& client, String songFolder) {
   client.print(responseTime);
   client.print(",\"countdownDuration\":");
   client.print(COUNTDOWN_DURATION);
+  client.print(",\"audioScheduled\":true");
   client.println("}");
   client.flush();
 }
@@ -761,6 +1000,11 @@ void handleClient() {
 
     if (req.indexOf("OPTIONS") >= 0) {
       handleCORSPreflight(client);
+    } else if (req.startsWith("GET /songs/")) {
+      int pathStart = req.indexOf(' ') + 1;
+      int pathEnd = req.indexOf(' ', pathStart);
+      String requestPath = pathEnd > pathStart ? req.substring(pathStart, pathEnd) : "";
+      handleSongFile(client, requestPath);
     } else if (req.indexOf("GET /handshake") >= 0 || req.indexOf("POST /handshake") >= 0) {
       while (client.available()) { String line = client.readStringUntil('\n'); if (line.length() <= 2) break; }
       handleHandshake(client);
@@ -930,6 +1174,7 @@ void setup() {
   initWiFi();
   WiFi.setSleep(false);
 
+  initAudioPlayback();
   drawMainScreen();
   startTime = millis();
   lastUpdate = millis();
@@ -941,7 +1186,7 @@ void updateMainMenu() {
   unsigned long now = millis();
   if (now - lastUpdate >= FLICKER_INTERVAL) {
     lastUpdate = now;
-    drawMainScreen();
+    drawWaitingMessage();
   }
 }
 
@@ -950,7 +1195,7 @@ void updateCountdown() {
   unsigned long elapsed = now - countdownStartTime;
   if (elapsed >= COUNTDOWN_DURATION) {
     state = 2;
-    startTime = millis();
+    startTime = countdownStartTime + COUNTDOWN_DURATION;
     lastUpdate = millis();
     return;
   }
@@ -976,6 +1221,7 @@ void updateGamePlay() {
     gameEnded = true;
     gameEndTime = millis();
     state = 3;
+    stopSongAudio();
     setGameResult(currentSongName, currentArtist, currentDifficulty, miss, ok, great, perfect);
     drawResultsScreen();
   }

@@ -154,7 +154,12 @@
     <div class="popup-box">
       <button class="close-popup" id="closePopup">×</button>
       <h2>CONNECT TO ESP32</h2>
-      <p>Please connect your ESP32 device to continue.</p>
+      <p>Connect to the ESP32 on the same Wi-Fi network. Allow local-network access if your browser asks.</p>
+      <label for="esp32Address">ESP32 address</label>
+      <input id="esp32Address" type="text" value="synchro.local" autocomplete="url"
+        style="display:block;width:100%;box-sizing:border-box;margin:10px 0;padding:10px;">
+      <button id="connectArduinoBtn" type="button">Connect</button>
+      <p id="connectionStatus" aria-live="polite"></p>
     </div>
   </div>
 
