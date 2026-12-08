@@ -4,12 +4,15 @@
 #include <ESPmDNS.h>
 #include <SD.h>
 #include <esp_heap_caps.h>
+#define AUDIO_TEST_DISABLED 0  // Set to 1 to disable MP3 playback for display-only tests.
+#if !AUDIO_TEST_DISABLED
 #include <AudioFileSourceSD.h>
 #include <AudioGeneratorMP3.h>
 #include <AudioOutputI2S.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <string.h>
+#endif
 
 #include <Adafruit_NeoPixel.h>
 
@@ -23,6 +26,7 @@ TFT_eSprite spr = TFT_eSprite(&tft);
 WiFiServer server(80);
 
 // MAX98357A I2S wiring: BCLK=GPIO12, LRC/WS=GPIO11, DIN=GPIO10.
+#if !AUDIO_TEST_DISABLED
 #define I2S_BCLK 12
 #define I2S_LRC  11
 #define I2S_DOUT 10
@@ -41,6 +45,7 @@ struct AudioCommand {
 const uint8_t AUDIO_COMMAND_START = 1;
 const uint8_t AUDIO_COMMAND_STOP = 2;
 QueueHandle_t audioCommandQueue = nullptr;
+#endif
 
 // ----- CONFIG -----
 const int button1 = 37;  // lane 0
@@ -50,12 +55,13 @@ const int button4 = 40;  // lane 3
 const char* ssid = "Guh";
 const char* password = "Nuhuhwhysolong";
 
-// SD on HSPI
+// SD on FSPI (SPI2). The TFT_eSPI setup selects HSPI (SPI3), so keeping
+// these devices on separate hosts avoids display writes contending with MP3 reads.
 #define SD_SCK   6
 #define SD_MISO  21
 #define SD_MOSI  13
 #define SD_CS    4
-SPIClass spiSD(HSPI);
+SPIClass spiSD(FSPI);
 
 // Display wiring: LED and VCC=3.3V, SCK=GPIO18, SDI=GPIO16,
 // D/C=GPIO17, RST=board Reset, CS=GPIO5, GND=GND.
@@ -407,7 +413,7 @@ void drawWiFiScreen(bool connecting) {
 ///////////////////// SD Card Functions /////////////////////
 
 bool initSDCard() {
-  Serial.println("Initializing SD card over HSPI...");
+  Serial.println("Initializing SD card over FSPI...");
   Serial.printf("SD pins: SCK=%d MISO=%d MOSI=%d CS=%d\n", SD_SCK, SD_MISO, SD_MOSI, SD_CS);
 
   pinMode(SD_CS, OUTPUT);
@@ -418,7 +424,7 @@ bool initSDCard() {
   bool sdOk = false;
   const int frequencies[] = {10000000, 4000000, 5000};
   for (int i = 0; i < 3 && !sdOk; i++) {
-    Serial.printf("Trying SD.begin on HSPI at %d Hz...\n", frequencies[i]);
+    Serial.printf("Trying SD.begin on FSPI at %d Hz...\n", frequencies[i]);
     if (SD.begin(SD_CS, spiSD, frequencies[i], "/sd", 5, false)) {
       uint8_t cardType = SD.cardType();
       uint64_t totalBytes = SD.totalBytes();
@@ -431,7 +437,7 @@ bool initSDCard() {
         SD.end();
       }
     } else {
-      Serial.println("SD.begin failed on HSPI.");
+      Serial.println("SD.begin failed on FSPI.");
     }
     delay(500);
   }
@@ -446,6 +452,7 @@ bool initSDCard() {
   return true;
 }
 
+#if !AUDIO_TEST_DISABLED
 void audioPlaybackTask(void* parameter) {
   (void)parameter;
   AudioCommand command;
@@ -528,6 +535,7 @@ void stopSongAudio() {
   command.action = AUDIO_COMMAND_STOP;
   xQueueOverwrite(audioCommandQueue, &command);
 }
+#endif
 
 ///////////////////// Network Functions /////////////////////
 
@@ -715,6 +723,7 @@ void handlePlay(WiFiClient& client, String songFolder) {
   }
 
   countdownStartTime = millis();
+#if !AUDIO_TEST_DISABLED
   if (!audioTaskActive || !scheduleSongAudio(songFolder, countdownStartTime + COUNTDOWN_DURATION)) {
     client.println("HTTP/1.1 404 Not Found");
     client.println("Content-Type: application/json");
@@ -725,6 +734,9 @@ void handlePlay(WiFiClient& client, String songFolder) {
     client.flush();
     return;
   }
+#else
+  // AUDIO TEST: keep game and display running without starting I2S/MP3 playback.
+#endif
 
   state = 1;
   resetScore();
@@ -749,7 +761,8 @@ void handlePlay(WiFiClient& client, String songFolder) {
   client.print(responseTime);
   client.print(",\"countdownDuration\":");
   client.print(COUNTDOWN_DURATION);
-  client.print(",\"audioScheduled\":true");
+  client.print(",\"audioScheduled\":");
+  client.print(AUDIO_TEST_DISABLED ? "false" : "true");
   client.println("}");
   client.flush();
 }
@@ -1163,19 +1176,27 @@ void initWiFi() {
 }
 
 void setup() {
+  // Monitor Setup
   Serial.begin(9600);
+  // On board LED Setup
   led.begin();
-  delay(2000);
-
+  // 4 Button Setup
   for (int i = 0; i < NUM_LANES; i++) pinMode(buttonPins[i], INPUT_PULLUP);
 
   initDisplay();
   sdCardAvailable = initSDCard();
+
   initWiFi();
+  // Disable WIFI power saving
   WiFi.setSleep(false);
 
+  
+  // AUDIO TEST: audio task disabled while measuring display performance.
+#if !AUDIO_TEST_DISABLED
   initAudioPlayback();
+#endif
   drawMainScreen();
+
   startTime = millis();
   lastUpdate = millis();
 }
@@ -1221,7 +1242,9 @@ void updateGamePlay() {
     gameEnded = true;
     gameEndTime = millis();
     state = 3;
+#if !AUDIO_TEST_DISABLED
     stopSongAudio();
+#endif
     setGameResult(currentSongName, currentArtist, currentDifficulty, miss, ok, great, perfect);
     drawResultsScreen();
   }
